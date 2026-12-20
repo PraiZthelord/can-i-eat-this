@@ -1,0 +1,20 @@
+# Data and secrets stay out of git
+data/raw/
+data/images/
+.env
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Local databases
+*.sqlite
+*.db

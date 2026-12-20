@@ -1,0 +1,30 @@
+# Project configuration. Validated by src/can_i_eat_this/config.py.
+data:
+  raw_dir: data/raw
+  images_dir: data/raw/images
+  sample_size: 300
+  user_agent: "can-i-eat-this/0.1 (student project; Open Food Facts sample download)"
+  request_delay_seconds: 1.0
+
+models:
+  # Free local models served by Ollama (>= 0.12.7, required for Qwen3-VL).
+  provider: ollama
+  small: "qwen3-vl:4b"
+  large: "qwen3-vl:8b"
+  baseline: tesseract
+  # The OLLAMA_HOST environment variable (or .env) overrides this.
+  ollama_host: "http://localhost:11434"
+
+rules:
+  rules_dir: data/rules
+
+eval:
+  labels_path: eval/labels.jsonl
+  split_path: eval/split.json
+  results_dir: eval/results
+  dev_fraction: 0.6
+  seed: 42
+
+budget:
+  # No paid APIs: the code refuses any other value and any non-local host.
+  max_usd_per_eval_run: 0
