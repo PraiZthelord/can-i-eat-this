@@ -2,9 +2,12 @@
 data:
   raw_dir: data/raw
   images_dir: data/raw/images
-  sample_size: 300
+  sample_size: 150   # stop once this many products are kept
+  max_pages: 15      # ...or after this many search pages (100 products each)
   user_agent: "can-i-eat-this/0.1 (student project; Open Food Facts sample download)"
-  request_delay_seconds: 1.0
+  # Open Food Facts country filter (English-label markets, e.g. united-kingdom).
+  country: united-kingdom
+  request_delay_seconds: 2.0
 
 models:
   # Free local models served by Ollama (>= 0.12.7, required for Qwen3-VL).
