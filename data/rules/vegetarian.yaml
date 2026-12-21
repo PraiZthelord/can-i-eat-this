@@ -1,0 +1,52 @@
+# data/rules/vegetarian.yaml
+diet: vegetarian
+definition: >
+  Lacto-ovo vegetarian: no meat, fish, seafood, or products of animal
+  slaughter. Milk, eggs and honey are allowed.
+source: "TODO: owner checks E-numbers against a reliable source and cites it here"
+
+decisions:
+  natural_flavourings: fits        # accepted small risk; vegan will treat as unsure
+  cheese_unstated_rennet: unsure   # animal rennet is common in traditional cheese
+  whey: fits                       # one step removed from rennet
+  shellac: unsure                  # vegetarians genuinely disagree
+  may_contain_statements: ignore   # cross-contamination is an allergy issue, not a diet issue
+
+# Phrases removed BEFORE matching, so they never trigger a rule
+safe_phrases:
+  - beef tomato
+  - beef tomatoes
+  - vegetable gelatine
+  - vegetable gelatin
+  - gelatine-free
+  - gelatin-free
+  - microbial rennet
+  - vegetable rennet
+  - vegetarian rennet
+  - vegetarian cheese
+  - coconut milk
+  - lamb's lettuce
+  - lambs lettuce
+
+does_not_fit:
+  - {name: meat, terms: [beef, pork, chicken, turkey, lamb, ham, bacon, mutton, duck, veal, venison, sausage, salami, pepperoni, chorizo, prosciutto]}
+  - {name: fish and seafood, terms: [fish, anchovy, anchovies, tuna, salmon, prawn, prawns, shrimp, crab, lobster, mussel, mussels, squid, cod]}
+  - {name: gelatine, terms: [gelatine, gelatin], e_numbers: [E441]}
+  - {name: slaughter fats, terms: [lard, suet, tallow, dripping, animal fat]}
+  - {name: meat or fish stock, terms: [meat stock, chicken stock, beef stock, fish stock, meat extract, beef extract, chicken extract, fish sauce, fish oil, bone broth]}
+  - {name: collagen, terms: [collagen]}
+  - {name: isinglass, terms: [isinglass]}
+  - {name: carmine, terms: [carmine, cochineal, carminic acid], e_numbers: [E120]}
+  - {name: animal rennet, terms: [animal rennet]}
+  - {name: bone phosphate, terms: [edible bone phosphate, bone phosphate], e_numbers: [E542]}
+
+unsure:
+  - {name: mono- and diglycerides, terms: [mono- and diglycerides of fatty acids, mono and diglycerides], e_numbers: [E471]}
+  - {name: glycerol, terms: [glycerol, glycerine, glycerin], e_numbers: [E422]}
+  - {name: stearic acid, terms: [stearic acid], e_numbers: [E570]}
+  - {name: L-cysteine, terms: [l-cysteine, cysteine], e_numbers: [E920]}
+  - {name: disodium inosinate, terms: [disodium inosinate], e_numbers: [E631]}
+  - {name: Worcestershire sauce, terms: [worcestershire sauce]}
+  - {name: cheese with unstated rennet, terms: [cheese], cleared_by: [microbial rennet, vegetable rennet, vegetarian rennet, animal rennet]}
+  - {name: rennet of unstated type, terms: [rennet], cleared_by: [microbial rennet, vegetable rennet, vegetarian rennet]}
+  - {name: shellac, terms: [shellac], e_numbers: [E904]}
