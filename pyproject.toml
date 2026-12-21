@@ -11,9 +11,13 @@ dependencies = [
     "pydantic>=2.5",
     "requests>=2.31",
     "pyyaml>=6.0",
+    "pillow>=10",
 ]
 
 [project.optional-dependencies]
+label = [
+    "streamlit>=1.30",  # scripts/label_app.py (Pillow comes with it)
+]
 dev = [
     "pytest>=8",
     "ruff>=0.5",

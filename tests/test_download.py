@@ -1,14 +1,22 @@
 """Tests for the Open Food Facts downloader. All HTTP is faked; nothing touches the network."""
 
+import io
 import json
 import logging
 from datetime import date
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from can_i_eat_this.config import DataConfig
-from can_i_eat_this.data.download import PRODUCT_URL, SEARCH_URL, download_sample
+from can_i_eat_this.data.download import (
+    PRODUCT_URL,
+    SEARCH_URL,
+    download_sample,
+    full_image_url,
+    refetch_images,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 IMG_BASE = "https://images.example.test/"
@@ -88,7 +96,7 @@ class FakeSession:
         return [u.removeprefix(PRODUCT_URL) for u in urls if u.startswith(PRODUCT_URL)]
 
 
-def product(code, text="water, sugar", image=True, name=None, with_images_dict=True):
+def product(code, text="water, sugar", image=True, name=None, with_images_dict=True, url=None):
     """A product shaped like the real v2 search response."""
     p = {
         "code": code,
@@ -102,7 +110,7 @@ def product(code, text="water, sugar", image=True, name=None, with_images_dict=T
         p["ingredients_text_en"] = text
     if image:
         p["selected_images"]["ingredients"] = {
-            "display": {"en": f"{IMG_BASE}{code}.jpg"},
+            "display": {"en": url or f"{IMG_BASE}{code}.jpg"},
             "small": {"en": f"{IMG_BASE}{code}_small.jpg"},
         }
     if with_images_dict:
@@ -132,8 +140,14 @@ def read_records(cfg):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def jpeg_bytes(width=40, height=20, colour=(200, 30, 30)):
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), colour).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
 def images_for(*codes):
-    return {f"{IMG_BASE}{c}.jpg": b"\xff\xd8fake-jpeg-" + c.encode() for c in codes}
+    return {f"{IMG_BASE}{c}.jpg": jpeg_bytes() for c in codes}
 
 
 def test_skips_products_without_english_ingredients(tmp_path):
@@ -430,3 +444,196 @@ def test_attribution_file_credits_open_food_facts_with_both_licences():
     assert "Open Food Facts" in text
     assert "opendatacommons.org/licenses/odbl" in text
     assert "creativecommons.org/licenses/by-sa" in text
+
+
+# --- full-size images -----------------------------------------------------------------------
+
+DISPLAY = IMG_BASE + "{code}/ingredients_en.63.400.jpg"
+FULL = IMG_BASE + "{code}/ingredients_en.63.full.jpg"
+
+
+def test_full_image_url_swaps_only_the_400_suffix():
+    assert full_image_url("https://x.test/a/ingredients_en.63.400.jpg") == (
+        "https://x.test/a/ingredients_en.63.full.jpg"
+    )
+    # Anything else is left alone: we cannot guess another URL.
+    assert full_image_url("https://x.test/a/ingredients_en.63.200.jpg") == (
+        "https://x.test/a/ingredients_en.63.200.jpg"
+    )
+    assert full_image_url("https://x.test/a.400.jpg/b.jpg") == "https://x.test/a.400.jpg/b.jpg"
+
+
+def test_download_saves_the_full_size_image_and_keeps_the_display_url(tmp_path):
+    cfg = make_config(tmp_path)
+    code = "111"
+    pages = {1: [product(code, url=DISPLAY.format(code=code))]}
+    full = jpeg_bytes(300, 120)
+    session = FakeSession(pages, {FULL.format(code=code): full})
+    run(cfg, session)
+    image_urls = [c["url"] for c in session.calls if c["url"].startswith(IMG_BASE)]
+    assert image_urls == [FULL.format(code=code)]  # the display image is never downloaded
+    record = read_records(cfg)[0]
+    assert record["image_url"] == FULL.format(code=code)
+    assert record["display_image_url"] == DISPLAY.format(code=code)
+    assert (record["image_width"], record["image_height"]) == (300, 120)
+    assert (cfg.images_dir / "111.jpg").read_bytes() == full
+
+
+def test_unreadable_image_bytes_are_skipped_and_leave_no_file(tmp_path):
+    cfg = make_config(tmp_path)
+    images = {f"{IMG_BASE}111.jpg": b"<html>not an image</html>", **images_for("222")}
+    manifest = run(cfg, FakeSession({1: [product("111"), product("222")]}, images))
+    assert [r["barcode"] for r in read_records(cfg)] == ["222"]
+    assert manifest.skipped_image_download_failed == 1
+    assert not (cfg.images_dir / "111.jpg").exists()
+
+
+def test_records_from_before_full_size_images_still_load(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111"])
+    session = FakeSession({1: [product("111")]}, {})
+    run(cfg, session)
+    assert read_records(cfg)[0]["barcode"] == "111"
+    assert [c for c in session.calls if c["url"].startswith(IMG_BASE)] == []
+
+
+# --- re-fetching the existing images --------------------------------------------------------
+
+
+def write_old_records(cfg, codes, small=(40, 10)):
+    """products.jsonl rows and image files as the first (display-size) download left them."""
+    cfg.images_dir.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for code in codes:
+        path = cfg.images_dir / f"{code}.jpg"
+        path.write_bytes(jpeg_bytes(*small))
+        lines.append(
+            json.dumps(
+                {
+                    "barcode": code,
+                    "name": f"Product {code}",
+                    "ingredients_text_en": "water",
+                    "allergens_tags": [],
+                    "image_url": DISPLAY.format(code=code),
+                    "image_path": path.as_posix(),
+                }
+            )
+        )
+    (cfg.raw_dir / "products.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def full_images(*codes, size=(900, 300)):
+    return {FULL.format(code=c): jpeg_bytes(*size, colour=(10, 10, 200)) for c in codes}
+
+
+def refetch(cfg, session, sleeps=None):
+    sleeps = sleeps if sleeps is not None else []
+    return refetch_images(cfg, session=session, sleep=sleeps.append)
+
+
+def test_refetch_replaces_images_without_searching(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111", "222"])
+    session = FakeSession({}, full_images("111", "222"))
+    result = refetch(cfg, session)
+    assert result.refetched == 2
+    assert [c["url"] for c in session.calls] == [FULL.format(code="111"), FULL.format(code="222")]
+    for code in ("111", "222"):
+        with Image.open(cfg.images_dir / f"{code}.jpg") as image:
+            assert image.size == (900, 300)
+
+
+def test_refetch_updates_records_but_keeps_paths_order_and_other_fields(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["222", "111"])
+    before = read_records(cfg)
+    refetch(cfg, FakeSession({}, full_images("111", "222")))
+    after = read_records(cfg)
+    assert [r["barcode"] for r in after] == ["222", "111"]
+    for old, new in zip(before, after, strict=True):
+        assert new["image_path"] == old["image_path"]
+        assert new["name"] == old["name"]
+        assert new["ingredients_text_en"] == old["ingredients_text_en"]
+        assert new["image_url"] == FULL.format(code=old["barcode"])
+        assert new["display_image_url"] == old["image_url"]
+        assert (new["image_width"], new["image_height"]) == (900, 300)
+
+
+def test_refetch_waits_after_every_request(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111", "222", "333"])
+    sleeps: list[float] = []
+    refetch(cfg, FakeSession({}, full_images("111", "222", "333")), sleeps)
+    assert sleeps == [0.5, 0.5, 0.5]
+
+
+def test_refetch_sends_the_user_agent(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111"])
+    session = FakeSession({}, full_images("111"))
+    refetch(cfg, session)
+    assert session.calls[0]["headers"]["User-Agent"] == "test-agent/0.1 (tests)"
+
+
+def test_refetch_stops_on_503_and_keeps_what_was_done(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111", "222", "333"])
+    fail = {FULL.format(code="222")}
+    session = FakeSession({}, full_images("111", "222", "333"), fail_images=fail)
+    result = refetch(cfg, session)
+    assert result.stopped_reason == "service_unavailable"
+    assert result.refetched == 1
+    assert [c["url"] for c in session.calls] == [FULL.format(code="111"), FULL.format(code="222")]
+    records = {r["barcode"]: r for r in read_records(cfg)}
+    assert records["111"]["image_width"] == 900
+    assert records["222"].get("image_width") is None
+    assert records["222"]["image_url"] == DISPLAY.format(code="222")  # untouched
+    with Image.open(cfg.images_dir / "222.jpg") as image:
+        assert image.size == (40, 10)  # old image still there
+
+
+def test_refetch_resumes_and_skips_images_already_replaced(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111", "222", "333"])
+    fail = {FULL.format(code="222")}
+    refetch(cfg, FakeSession({}, full_images("111", "222", "333"), fail_images=fail))
+    second = FakeSession({}, full_images("111", "222", "333"))
+    result = refetch(cfg, second)
+    assert [c["url"] for c in second.calls] == [FULL.format(code="222"), FULL.format(code="333")]
+    assert result.already_done == 1
+    assert result.refetched == 2
+    assert result.stopped_reason == "completed"
+    assert all(r["image_width"] == 900 for r in read_records(cfg))
+
+
+def test_refetch_keeps_the_old_image_when_a_download_fails_or_is_not_an_image(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111", "222", "333"])
+    images = full_images("333")
+    images[FULL.format(code="222")] = b"<html>error</html>"  # 111 is missing -> 404
+    result = refetch(cfg, FakeSession({}, images))
+    assert result.refetched == 1
+    assert result.failed == 2
+    assert result.stopped_reason == "completed"
+    for code in ("111", "222"):
+        with Image.open(cfg.images_dir / f"{code}.jpg") as image:
+            assert image.size == (40, 10)
+    assert {r["barcode"]: r.get("image_width") for r in read_records(cfg)} == {
+        "111": None,
+        "222": None,
+        "333": 900,
+    }
+
+
+def test_refetch_does_not_touch_the_manifest(tmp_path):
+    cfg = make_config(tmp_path)
+    write_old_records(cfg, ["111"])
+    (cfg.raw_dir / "MANIFEST.json").write_text('{"sentinel": 1}\n', encoding="utf-8")
+    refetch(cfg, FakeSession({}, full_images("111")))
+    assert (cfg.raw_dir / "MANIFEST.json").read_text(encoding="utf-8") == '{"sentinel": 1}\n'
+
+
+def test_refetch_without_products_file_is_a_clear_error(tmp_path):
+    cfg = make_config(tmp_path)
+    with pytest.raises(FileNotFoundError, match="products.jsonl"):
+        refetch(cfg, FakeSession({}, {}))

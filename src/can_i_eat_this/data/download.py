@@ -6,19 +6,27 @@ requests. Output (git-ignored): products.jsonl, images/<barcode>.jpg and MANIFES
 The run stops when `sample_size` products are kept, after `max_pages` search pages, when the
 results run out, or at the first 503/429 (no retries: whatever was kept so far is saved).
 
+Images are saved at full size: the ingredients image URL ends in ".400.jpg" (display size) and
+the same URL ending in ".full.jpg" is the original upload. The display URL is kept in the record.
+
 Run:  python -m can_i_eat_this.data.download
+      python -m can_i_eat_this.data.download --refetch-images   (replace saved images, no search)
 """
 
 from __future__ import annotations
 
+import argparse
+import io
 import json
 import logging
 import time
 from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 from typing import Any, Protocol
 
 import requests
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from can_i_eat_this.config import DataConfig, load_config
@@ -53,8 +61,12 @@ class ProductRecord(BaseModel):
     name: str
     ingredients_text_en: str = Field(min_length=1)
     allergens_tags: list[str]
-    image_url: str
+    image_url: str  # the URL the saved file came from (full size once re-fetched)
     image_path: str
+    # Added when images moved to full size; None in records from the first (display-size) run.
+    display_image_url: str | None = None
+    image_width: int | None = None
+    image_height: int | None = None
 
 
 class PageStats(BaseModel):
@@ -107,6 +119,24 @@ def _ingredients_image_url(product: dict) -> str | None:
     return url.strip() if isinstance(url, str) and url.strip() else None
 
 
+def full_image_url(display_url: str) -> str:
+    """The original upload for a display-size URL (".400.jpg" -> ".full.jpg"), else unchanged."""
+    if display_url.endswith(".400.jpg"):
+        return display_url.removesuffix(".400.jpg") + ".full.jpg"
+    return display_url
+
+
+def _image_size(content: bytes) -> tuple[int, int]:
+    """Width and height of an image, or ValueError if the bytes are not a readable image."""
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image.verify()
+        with Image.open(io.BytesIO(content)) as image:
+            return image.size
+    except Exception as exc:
+        raise ValueError(f"not a readable image: {exc}") from exc
+
+
 def _product_name(product: dict, barcode: str) -> str:
     return (product.get("product_name") or "").strip() or barcode
 
@@ -137,20 +167,11 @@ def _log_page(stats: PageStats) -> None:
     )
 
 
-def download_sample(
-    cfg: DataConfig,
-    session: Session | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-    today: date | None = None,
-) -> Manifest:
-    session = session or requests.Session()
+def _polite_getter(
+    cfg: DataConfig, session: Session, sleep: Callable[[float], None]
+) -> Callable[..., Any]:
+    """GET with our User-Agent, a delay after every request, and 429/503 -> ServiceUnavailable."""
     headers = {"User-Agent": cfg.user_agent}
-    cfg.raw_dir.mkdir(parents=True, exist_ok=True)
-    cfg.images_dir.mkdir(parents=True, exist_ok=True)
-
-    records = _load_existing(cfg)
-    already = len(records)
-    pages: list[PageStats] = []
 
     def polite_get(url: str, params: dict | None = None) -> Any:
         response = session.get(
@@ -161,6 +182,25 @@ def download_sample(
             raise ServiceUnavailableError(f"HTTP {response.status_code} from {url}")
         response.raise_for_status()
         return response
+
+    return polite_get
+
+
+def download_sample(
+    cfg: DataConfig,
+    session: Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    today: date | None = None,
+) -> Manifest:
+    session = session or requests.Session()
+    cfg.raw_dir.mkdir(parents=True, exist_ok=True)
+    cfg.images_dir.mkdir(parents=True, exist_ok=True)
+
+    records = _load_existing(cfg)
+    already = len(records)
+    pages: list[PageStats] = []
+
+    polite_get = _polite_getter(cfg, session, sleep)
 
     stopped = "max_pages_reached"
     for page in range(1, cfg.max_pages + 1):
@@ -201,19 +241,21 @@ def download_sample(
                     detail = polite_get(
                         f"{PRODUCT_URL}{barcode}", {"fields": DETAIL_FIELDS}
                     ).json()
-                    image_url = _ingredients_image_url(detail.get("product") or {})
+                    display_url = _ingredients_image_url(detail.get("product") or {})
                 except ServiceUnavailableError:
                     raise
                 except Exception:
-                    image_url = None
-                if image_url is None:
+                    display_url = None
+                if display_url is None:
                     stats.skipped_no_ingredients_image += 1
                     continue
                 image_file = cfg.images_dir / f"{barcode}.jpg"
+                full_url = full_image_url(display_url)
                 try:
-                    image_file.write_bytes(polite_get(image_url).content)
+                    content = polite_get(full_url).content
+                    width, height = _image_size(content)
+                    image_file.write_bytes(content)  # only after the bytes proved to be an image
                 except ServiceUnavailableError:
-                    image_file.unlink(missing_ok=True)
                     raise
                 except Exception:
                     image_file.unlink(missing_ok=True)
@@ -224,8 +266,11 @@ def download_sample(
                     name=_product_name(product, barcode),
                     ingredients_text_en=text,
                     allergens_tags=list(product.get("allergens_tags") or []),
-                    image_url=image_url,
+                    image_url=full_url,
                     image_path=image_file.as_posix(),
+                    display_image_url=display_url,
+                    image_width=width,
+                    image_height=height,
                 )
                 stats.kept += 1
             _log_page(stats)
@@ -266,9 +311,92 @@ def download_sample(
     return manifest
 
 
-def main() -> None:
+class RefetchResult(BaseModel):
+    total: int
+    already_done: int
+    refetched: int
+    failed: int
+    stopped_reason: str  # "completed" or "service_unavailable"
+
+
+def refetch_images(
+    cfg: DataConfig,
+    session: Session | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> RefetchResult:
+    """Replace the saved images with full-size ones, without searching again.
+
+    Records and image paths stay the same (only image_url, display_image_url, image_width and
+    image_height change), so labels that point at the image paths keep working. Records already
+    re-fetched are skipped, so a run stopped by a 503/429 can simply be repeated. An image that
+    fails to download or is not a readable image leaves the old image and record untouched.
+    """
+    path = cfg.raw_dir / "products.jsonl"
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} not found: run the download first")
+    session = session or requests.Session()
+    polite_get = _polite_getter(cfg, session, sleep)
+    records = [
+        ProductRecord.model_validate_json(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    already = refetched = failed = 0
+    stopped = "completed"
+    for index, record in enumerate(records):
+        if record.display_image_url is not None and record.image_width is not None:
+            already += 1
+            continue
+        display_url = record.display_image_url or record.image_url
+        full_url = full_image_url(display_url)
+        try:
+            content = polite_get(full_url).content
+            width, height = _image_size(content)
+        except ServiceUnavailableError as exc:
+            log.warning("stopping early: %s", exc)
+            stopped = "service_unavailable"
+            break
+        except Exception as exc:
+            log.warning("kept the old image for %s: %s", record.barcode, exc)
+            failed += 1
+            continue
+        Path(record.image_path).write_bytes(content)
+        records[index] = record.model_copy(
+            update={
+                "image_url": full_url,
+                "display_image_url": display_url,
+                "image_width": width,
+                "image_height": height,
+            }
+        )
+        refetched += 1
+        log.info("refetched %s: %dx%d", record.barcode, width, height)
+
+    path.write_text("".join(r.model_dump_json() + "\n" for r in records), encoding="utf-8")
+    return RefetchResult(
+        total=len(records),
+        already_done=already,
+        refetched=refetched,
+        failed=failed,
+        stopped_reason=stopped,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Download an Open Food Facts sample.")
+    parser.add_argument(
+        "--refetch-images",
+        action="store_true",
+        help="replace the saved images with full-size ones, without searching again",
+    )
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    manifest = download_sample(load_config().data)
+    cfg = load_config().data
+    if args.refetch_images:
+        print(json.dumps(refetch_images(cfg).model_dump(), indent=2))
+        return
+    manifest = download_sample(cfg)
     summary = manifest.model_dump(exclude={"pages"})
     print(json.dumps(summary, indent=2))
 
