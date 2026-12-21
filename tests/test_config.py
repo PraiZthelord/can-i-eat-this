@@ -30,6 +30,9 @@ def test_repo_config_loads():
     assert cfg.models.small == "qwen3-vl:4b"
     assert cfg.models.large == "qwen3-vl:8b"
     assert cfg.models.ollama_host == "http://localhost:11434"
+    assert cfg.data.country == "united-kingdom"
+    assert cfg.data.sample_size == 150
+    assert cfg.data.max_pages == 15
     assert 0 < cfg.eval.dev_fraction < 1
 
 

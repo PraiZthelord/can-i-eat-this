@@ -25,8 +25,10 @@ class _Section(BaseModel):
 class DataConfig(_Section):
     raw_dir: Path
     images_dir: Path
-    sample_size: int = Field(gt=0)
+    sample_size: int = Field(gt=0)  # stop once this many products are kept
+    max_pages: int = Field(gt=0)  # ...or after fetching this many search pages
     user_agent: str = Field(min_length=1)
+    country: str = Field(min_length=1)  # Open Food Facts countries_tags_en value
     request_delay_seconds: float = Field(ge=0)
 
 
